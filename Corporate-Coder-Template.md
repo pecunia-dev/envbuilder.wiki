@@ -135,9 +135,6 @@ variable "http_proxy"   { type = string  default = "" }
 variable "https_proxy"  { type = string  default = "" }
 variable "no_proxy"     { type = string  default = "127.0.0.1,localhost,.svc,.cluster.local" }
 variable "ca_bundle_b64"{ type = string  default = "" } # base64 of PEM (no newlines)
-
-# Where to fetch the agent binary (served by your control plane)
-variable "agent_download_url" { type = string default = "https://coder.corp.local/assets/agent" }
 ```
 
 ---
@@ -197,7 +194,6 @@ resource "kubernetes_persistent_volume_claim" "home" {
     resources { requests = { storage = var.storage_size } }
   }
 }
-
 # Coder agent bootstraps inside the dev container
 resource "coder_agent" "dev" {
   os   = "linux"
@@ -214,38 +210,70 @@ resource "coder_agent" "dev" {
   # Startup script runs *inside* the dev container
   startup_script = <<-EOT
     #!/usr/bin/env bash
-    set -euxo pipefail
+    set -euo pipefail
 
-    # Trust corporate CA if provided
-    if [ -n "${CA_BUNDLE_B64}" ]; then
+    # CA trust (optional)
+    if [ -n "${CA_BUNDLE_B64:-}" ]; then
       echo "Installing corporate CA..." >&2 || true
       echo "${CA_BUNDLE_B64}" | base64 -d > /usr/local/share/ca-certificates/corp.crt || true
       update-ca-certificates || true
       git config --global http.sslCAInfo /etc/ssl/certs/ca-certificates.crt || true
       npm config set cafile /etc/ssl/certs/ca-certificates.crt || true
-      # pip will use system certs; set if needed: pip config set global.cert /etc/ssl/certs/ca-certificates.crt
     fi
 
-    # Configure git proxies if set
-    [ -n "${HTTP_PROXY}" ] && git config --global http.proxy "${HTTP_PROXY}" || true
-    [ -n "${HTTPS_PROXY}" ] && git config --global https.proxy "${HTTPS_PROXY}" || true
+    # Proxies
+    export http_proxy="${HTTP_PROXY:-}"
+    export https_proxy="${HTTPS_PROXY:-}"
+    export no_proxy="${NO_PROXY:-}"
 
-    # If coder binary not present, fetch from control plane (through proxy)
+    # Use user-local bin as fallback install path
+    export PATH="$HOME/.local/bin:$PATH"
+
+    # If coder is missing, try server-hosted binary first, then public installer
     if ! command -v coder >/dev/null 2>&1; then
-      echo "Fetching coder agent..." >&2
-      curl -fsSL ${AGENT_DOWNLOAD_URL} -o /usr/local/bin/coder
-      chmod +x /usr/local/bin/coder
+      ARCH="$(uname -m)"
+      case "$ARCH" in
+        x86_64) ARCH=amd64 ;;
+        aarch64|arm64) ARCH=arm64 ;;
+        *) ARCH=amd64 ;;
+      esac
+
+      if [ -n "${CODER_ACCESS_URL:-}" ]; then
+        BIN_URL="${CODER_ACCESS_URL%/}/bin/coder-linux-${ARCH}"
+        echo "Attempting agent download from ${BIN_URL} ..." >&2
+        if curl -fsSL --retry 3 "$BIN_URL" -o /tmp/coder && chmod +x /tmp/coder; then
+          if install -m 0755 /tmp/coder /usr/local/bin/coder 2>/dev/null; then
+            :
+          else
+            mkdir -p "$HOME/.local/bin"
+            install -m 0755 /tmp/coder "$HOME/.local/bin/coder"
+          fi
+        else
+          echo "Fallback to public installer ..." >&2
+          if command -v sudo >/dev/null 2>&1; then
+            curl -fsSL https://coder.com/install.sh | sudo sh
+          else
+            curl -fsSL https://coder.com/install.sh | sh
+          fi
+        fi
+      else
+        echo "CODER_ACCESS_URL not set; using public installer ..." >&2
+        if command -v sudo >/dev/null 2>&1; then
+          curl -fsSL https://coder.com/install.sh | sudo sh
+        else
+          curl -fsSL https://coder.com/install.sh | sh
+        fi
+      fi
     fi
 
-    exec /usr/local/bin/coder agent
+    exec coder agent
   EOT
 
   env = {
-    HTTP_PROXY        = var.http_proxy
-    HTTPS_PROXY       = var.https_proxy
-    NO_PROXY          = var.no_proxy
-    CA_BUNDLE_B64     = var.ca_bundle_b64
-    AGENT_DOWNLOAD_URL= var.agent_download_url
+    HTTP_PROXY   = var.http_proxy
+    HTTPS_PROXY  = var.https_proxy
+    NO_PROXY     = var.no_proxy
+    CA_BUNDLE_B64= var.ca_bundle_b64
   }
 }
 
