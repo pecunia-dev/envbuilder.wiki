@@ -305,7 +305,6 @@ resource "kubernetes_pod" "workspace" {
       env { name = "HTTPS_PROXY"      value = var.https_proxy }
       env { name = "NO_PROXY"         value = var.no_proxy }
       env { name = "CA_BUNDLE_B64"    value = var.ca_bundle_b64 }
-      env { name = "AGENT_DOWNLOAD_URL" value = var.agent_download_url }
 
       resources {
         limits   = { cpu = var.cpu, memory = var.memory }
